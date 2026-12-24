@@ -1,0 +1,184 @@
+# Download mirror for GrainStreet/agriguard-app (the public download site).
+# scripts/publish_apk.sh copies this file in on every release, next to
+# monitor.yml. CLAUDE.md "Downloads and links must never break": every
+# download button has a fallback mirror (a GitHub Release asset).
+#
+# On each push it attaches both APKs to a GitHub Release "build-N", checks the
+# release files byte for byte (sha256), and only then names the mirror in
+# version.json and on the download page, so no page ever links to a mirror
+# that does not exist. It uses this repo's own token: no secret is needed.
+# The Mac app (mac/GrainStreet-macOS.zip) gets the same: release "mac-build-N".
+#
+# Release tags point at a tiny orphan branch, release-tags, never at the Pages
+# commit, so old APKs never stay in this repo's history (the next release
+# replaces the whole repo to stay under GitHub Pages' 1 GB limit).
+name: Download mirror
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  pages: write
+
+concurrency:
+  group: download-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the build
+        id: v
+        run: |
+          set -euo pipefail
+          BUILD=$(jq -r '.build' version.json)
+          case "$BUILD" in ''|*[!0-9]*) echo "::error::version.json has no build number"; exit 1;; esac
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          if jq -e '.mirror_url and .mirror_url_arm32' version.json >/dev/null; then
+            echo "done=true" >> "$GITHUB_OUTPUT"
+            echo "Build $BUILD already names its mirror."
+          fi
+
+      - name: Read the Mac build
+        id: m
+        run: |
+          set -euo pipefail
+          if [ ! -s mac/version.json ]; then
+            echo "done=true" >> "$GITHUB_OUTPUT"; echo "No Mac app published."; exit 0
+          fi
+          BUILD=$(jq -r '.build' mac/version.json)
+          case "$BUILD" in ''|*[!0-9]*) echo "::error::mac/version.json has no build number"; exit 1;; esac
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          if jq -e '.mirror_url' mac/version.json >/dev/null; then
+            echo "done=true" >> "$GITHUB_OUTPUT"
+            echo "Mac build $BUILD already names its mirror."
+          fi
+
+      - name: Check the APKs match version.json
+        if: steps.v.outputs.done != 'true'
+        run: |
+          set -euo pipefail
+          test "$(sha256sum agriguard.apk | cut -d' ' -f1)" = "$(jq -r .sha256 version.json)"
+          test "$(sha256sum agriguard-arm32.apk | cut -d' ' -f1)" = "$(jq -r .sha256_arm32 version.json)"
+
+      - name: Release tags branch
+        if: steps.v.outputs.done != 'true' || steps.m.outputs.done != 'true'
+        run: |
+          set -euo pipefail
+          if ! git ls-remote --exit-code origin refs/heads/release-tags >/dev/null; then
+            tmp=$(mktemp -d)
+            git -C "$tmp" init -q -b release-tags
+            printf 'Release tags for the APK download mirror. The APKs are release assets.\n' > "$tmp/README.md"
+            git -C "$tmp" add README.md
+            git -C "$tmp" -c user.name="GrainStreet release" -c user.email="release@grainstreet.trade" commit -q -m "Release tags"
+            git -C "$tmp" push -q "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" release-tags
+          fi
+
+      - name: Create the release
+        if: steps.v.outputs.done != 'true'
+        run: |
+          set -euo pipefail
+          B=${{ steps.v.outputs.build }}
+          V=$(jq -r .version version.json)
+          if ! gh release view "build-$B" --repo "$REPO" >/dev/null 2>&1; then
+            printf 'GrainStreet for Android %s (build %s). Mirror of https://grainstreet.github.io/agriguard-app\n\nSHA-256 agriguard.apk: %s\nSHA-256 agriguard-arm32.apk: %s\n' \
+              "$V" "$B" "$(jq -r .sha256 version.json)" "$(jq -r .sha256_arm32 version.json)" > notes.txt
+            gh release create "build-$B" --repo "$REPO" --target release-tags \
+              --title "Build $B ($V)" --notes-file notes.txt --latest \
+              agriguard.apk agriguard-arm32.apk
+          fi
+
+      - name: Check the mirror files download and match
+        if: steps.v.outputs.done != 'true'
+        run: |
+          set -euo pipefail
+          B=${{ steps.v.outputs.build }}
+          for f in agriguard.apk:sha256 agriguard-arm32.apk:sha256_arm32; do
+            name=${f%%:*}; key=${f##*:}
+            url="https://github.com/${REPO}/releases/download/build-$B/$name"
+            for i in 1 2 3 4 5; do
+              curl -fsSL --retry 3 -o "/tmp/$name" "$url" && break
+              sleep 10
+            done
+            got=$(sha256sum "/tmp/$name" | cut -d' ' -f1)
+            test "$got" = "$(jq -r ".$key" version.json)" || { echo "::error::$url does not match version.json"; exit 1; }
+            echo "OK $url"
+          done
+
+      - name: Name the mirror on the download page and in version.json
+        if: steps.v.outputs.done != 'true'
+        run: |
+          set -euo pipefail
+          B=${{ steps.v.outputs.build }}
+          base="https://github.com/${REPO}/releases/download/build-$B"
+          jq -c --arg a "$base/agriguard.apk" --arg b "$base/agriguard-arm32.apk" \
+            '. + {mirror_url: $a, mirror_url_arm32: $b}' version.json > v.tmp && mv v.tmp version.json
+          python3 - "$base" <<'PY'
+          import sys
+          base = sys.argv[1]
+          page = open("index.html", encoding="utf-8").read()
+          if "releases/download/" not in page:
+              line = (f'<p>Download not starting? Try the mirror: <a href="{base}/agriguard.apk">app</a> · '
+                      f'<a href="{base}/agriguard-arm32.apk">older phones</a> (same files, on GitHub).</p>\n')
+              page = page.replace("<p>SHA-256", line + "<p>SHA-256", 1)
+              open("index.html", "w", encoding="utf-8").write(page)
+          PY
+          grep -q "releases/download/build-$B/agriguard.apk" index.html
+          rm -f notes.txt
+          git add version.json index.html
+          git -c user.name="GrainStreet release" -c user.email="release@grainstreet.trade" commit -q -m "Build $B: download mirror on GitHub Releases"
+          git push -q origin HEAD:main
+          # A push made with this token does not start a Pages build by itself.
+          gh api -X POST "repos/${REPO}/pages/builds" >/dev/null || echo "::warning::Could not request a Pages build"
+          echo "Mirror for build $B: $base/agriguard.apk" >> "$GITHUB_STEP_SUMMARY"
+
+      # The Mac app. Runs even if the APK mirror failed: neither download
+      # depends on the other.
+      - name: Mirror the Mac app
+        if: ${{ !cancelled() && steps.m.outcome == 'success' && steps.m.outputs.done != 'true' }}
+        run: |
+          set -euo pipefail
+          B=${{ steps.m.outputs.build }}
+          ZIP=mac/GrainStreet-macOS.zip
+          SHA=$(jq -r .sha256 mac/version.json)
+          V=$(jq -r .version mac/version.json)
+          test "$(sha256sum "$ZIP" | cut -d' ' -f1)" = "$SHA" || { echo "::error::$ZIP does not match mac/version.json"; exit 1; }
+          if ! gh release view "mac-build-$B" --repo "$REPO" >/dev/null 2>&1; then
+            printf 'GrainStreet for Mac %s (build %s). Mirror of https://grainstreet.github.io/agriguard-app/mac/\n\nSHA-256 GrainStreet-macOS.zip: %s\n' \
+              "$V" "$B" "$SHA" > /tmp/mac-notes.txt
+            gh release create "mac-build-$B" --repo "$REPO" --target release-tags \
+              --title "Mac build $B ($V)" --notes-file /tmp/mac-notes.txt --latest=false "$ZIP"
+          fi
+          url="https://github.com/${REPO}/releases/download/mac-build-$B/GrainStreet-macOS.zip"
+          for i in 1 2 3 4 5; do
+            curl -fsSL --retry 3 -o /tmp/mac-mirror.zip "$url" && break
+            sleep 10
+          done
+          test "$(sha256sum /tmp/mac-mirror.zip | cut -d' ' -f1)" = "$SHA" || { echo "::error::$url does not match mac/version.json"; exit 1; }
+          jq -c --arg u "$url" '. + {mirror_url: $u}' mac/version.json > /tmp/mac-version.json
+          mv /tmp/mac-version.json mac/version.json
+          python3 - "$url" <<'PY'
+          import sys
+          url = sys.argv[1]
+          page = open("mac/index.html", encoding="utf-8").read()
+          if "releases/download/" not in page:
+              line = f'<p>Download not starting? Try the <a href="{url}">mirror on GitHub</a> (same file).</p>\n'
+              page = page.replace("<h2>Opening it the first time</h2>", line + "<h2>Opening it the first time</h2>", 1)
+              open("mac/index.html", "w", encoding="utf-8").write(page)
+          PY
+          grep -q "releases/download/mac-build-$B/" mac/index.html
+          git add mac/version.json mac/index.html
+          git -c user.name="GrainStreet release" -c user.email="release@grainstreet.trade" commit -q -m "Mac build $B: download mirror on GitHub Releases"
+          git push -q origin HEAD:main
+          gh api -X POST "repos/${REPO}/pages/builds" >/dev/null || echo "::warning::Could not request a Pages build"
+          echo "Mirror for Mac build $B: $url" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,112 @@
+# Download monitor. scripts/publish_apk.sh copies this file to
+# .github/workflows/monitor.yml in the public download repo
+# (GrainStreet/agriguard-app) on every release; it is kept here because that
+# repo is replaced on each publish. It runs there because public repos get free
+# Actions minutes: 48 runs a day would use most of the private repo's monthly
+# allowance (planning/BUDGET.md).
+#
+# Every 30 minutes: every download URL, the website, and the API health
+# endpoint, plus a check that version.json and /app/latest agree on build,
+# size and sha256. On failure it opens (or comments on) one issue labelled
+# "download-monitor"; when everything passes again it closes it.
+name: download monitor
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+concurrency:
+  group: download-monitor
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Check every download and the API
+        id: check
+        run: |
+          set -u
+          fail=""
+          check() {  # name url [extra curl args]
+            local name=$1 url=$2; shift 2
+            local code
+            code=$(curl -sS -o /dev/null -w '%{http_code}' -L --retry 2 --retry-delay 10 --max-time 60 "$@" "$url" || echo 000)
+            if [ "$code" -ge 200 ] && [ "$code" -lt 400 ]; then
+              echo "ok   $code $name"
+            else
+              echo "FAIL $code $name ($url)"; fail="$fail\n- $name: HTTP $code <$url>"
+            fi
+          }
+          # First kilobyte only: proves the file is served without pulling 10 MB.
+          check "APK 64-bit (download site)" https://grainstreet.github.io/agriguard-app/agriguard.apk -r 0-1023
+          check "APK 32-bit (download site)" https://grainstreet.github.io/agriguard-app/agriguard-arm32.apk -r 0-1023
+          check "Download page" https://grainstreet.github.io/agriguard-app/
+          check "version.json" https://grainstreet.github.io/agriguard-app/version.json
+          check "Website" https://grainstreet.trade/
+          check "Website get-the-app section" https://grainstreet.trade/learn
+          # The API may be slow to answer; downloads never depend on it.
+          check "API health" https://api.grainstreet.trade/health
+          check "API /app/latest" https://api.grainstreet.trade/app/latest
+          check "API /app/download (redirect to APK)" https://api.grainstreet.trade/app/download -r 0-1023
+
+          # The Mac app, once one is published (scripts/publish_mac.sh): its
+          # zip, page and mirror. Before the first Mac publish there is no
+          # mac/version.json and the website shows no Mac button, so nothing
+          # is checked.
+          mac=$(curl -fsS --max-time 30 "https://grainstreet.github.io/agriguard-app/mac/version.json" 2>/dev/null || true)
+          if [ -n "$mac" ]; then
+            check "Mac download page" https://grainstreet.github.io/agriguard-app/mac/
+            check "Mac app zip (download site)" https://grainstreet.github.io/agriguard-app/mac/GrainStreet-macOS.zip -r 0-1023
+            mirror=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("mirror_url",""))' "$mac" 2>/dev/null || true)
+            if [ -n "$mirror" ]; then check "Mac app zip (GitHub mirror)" "$mirror" -r 0-1023; fi
+          fi
+
+          # version.json and /app/latest must agree after every release.
+          v=$(curl -sS --max-time 30 https://grainstreet.github.io/agriguard-app/version.json || true)
+          a=$(curl -sS --max-time 60 https://api.grainstreet.trade/app/latest || true)
+          agree=$(python3 - "$v" "$a" <<'PY'
+          import json, sys
+          try:
+              v, a = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+          except Exception as exc:
+              print(f"could not read both ({exc.__class__.__name__})"); sys.exit()
+          bad = [k for k in ("build", "size_bytes", "sha256", "size_bytes_arm32", "sha256_arm32") if v.get(k) != a.get(k)]
+          print("ok" if not bad else "differ on " + ", ".join(bad))
+          PY
+          )
+          if [ "$agree" = ok ]; then echo "ok   version.json and /app/latest agree"
+          else echo "FAIL version.json vs /app/latest: $agree"; fail="$fail\n- version.json and /app/latest: $agree"; fi
+
+          {
+            echo "failures<<EOF"
+            printf "%b\n" "$fail"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          [ -z "$fail" ]
+
+      - name: Open or update the issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FAILURES: ${{ steps.check.outputs.failures }}
+        run: |
+          gh label create download-monitor --color B60205 --description "Automatic download check" 2>/dev/null || true
+          body=$(printf 'Download check failed at %s UTC.\n%s\n\nRun: %s/%s/actions/runs/%s' \
+            "$(date -u '+%Y-%m-%d %H:%M')" "$FAILURES" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
+          n=$(gh issue list --label download-monitor --state open --json number -q '.[0].number')
+          if [ -n "$n" ]; then gh issue comment "$n" --body "$body"
+          else gh issue create --title "Download check failing" --label download-monitor --body "$body"; fi
+
+      - name: Close the issue when everything passes
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for n in $(gh issue list --label download-monitor --state open --json number -q '.[].number'); do
+            gh issue close "$n" --comment "All downloads and the API pass again ($(date -u '+%Y-%m-%d %H:%M') UTC)."
+          done
